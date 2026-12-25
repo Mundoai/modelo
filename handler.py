@@ -297,7 +297,7 @@ def _download_models_from_hf(checkpoint_path: "Path", missing: list):
     from huggingface_hub import snapshot_download as _hf_download
     from acestep.model_downloader import SUBMODEL_REGISTRY, MAIN_MODEL_REPO
 
-    _main_components = {"vae", "Qwen3-Embedding-0.6B"}
+    _main_components = {"vae", "Qwen3-Embedding-0.6B", "acestep-5Hz-lm-1.7B"}
     _main_missing = [c for c in missing if c in _main_components]
     _sub_missing = [c for c in missing if c not in _main_components]
 
@@ -378,8 +378,6 @@ def initialize_model():
         # limits, no cache overhead) and uses existing S3 credentials.
         checkpoint_path = Path(CHECKPOINTS_DIR)
         _required = [DIT_MODEL, "vae", "Qwen3-Embedding-0.6B"]
-        if LM_MODEL:
-            _required.append(LM_MODEL)
         _missing = [c for c in _required if not (checkpoint_path / c / COMPLETE_MARKER).exists()]
         if _missing:
             logger.info(f"[init] Missing components: {_missing}")
@@ -388,6 +386,11 @@ def initialize_model():
             except Exception as r2_err:
                 logger.warning(f"[init] R2 download failed: {r2_err} — falling back to HuggingFace")
                 _download_models_from_hf(checkpoint_path, _missing)
+
+        # The planner is not in R2: fetch it alone from HF, so its absence never sends the
+        # other components down the slower fallback.
+        if LM_MODEL and not (checkpoint_path / LM_MODEL / COMPLETE_MARKER).exists():
+            _download_models_from_hf(checkpoint_path, [LM_MODEL])
 
         logger.info(f"[timing] weights_on_disk at {time.time() - start:.1f}s into init")
 
@@ -425,20 +428,18 @@ def initialize_model():
         # ── LLM handler (optional) ────────────────────────────────────────
         _llm_handler = LLMHandler()
         if LM_MODEL:
-            try:
-                lm_status, lm_success = _llm_handler.initialize(
-                    checkpoint_dir=CHECKPOINTS_DIR,
-                    lm_model_path=LM_MODEL,
-                    backend="pt",
-                    device=device,
-                    offload_to_cpu=CPU_OFFLOAD,
-                )
-                if lm_success:
-                    logger.info(f"[init] LLM ready: {lm_status[:100]}")
-                else:
-                    logger.warning(f"[init] LLM init failed (non-fatal): {lm_status[:100]}")
-            except Exception as e:
-                logger.warning(f"[init] LLM error (non-fatal): {e}")
+            lm_status, lm_success = _llm_handler.initialize(
+                checkpoint_dir=CHECKPOINTS_DIR,
+                lm_model_path=LM_MODEL,
+                backend="pt",
+                device=device,
+                offload_to_cpu=CPU_OFFLOAD,
+            )
+            if not lm_success:
+                raise RuntimeError(f"Planner init failed: {lm_status}")
+            logger.info(f"[init] LLM ready: {lm_status[:100]}")
+            if device == "cuda":
+                logger.info(f"[vram] after init: {torch.cuda.memory_allocated() / 1e9:.1f}GB allocated")
         else:
             logger.info("[init] LLM disabled (ACESTEP_LM_MODEL not set)")
 
@@ -689,7 +690,11 @@ def _handle_job(job):
                     logger.warning(f"[job:{job_id}] Source audio download failed: {src_err} — falling back to text2music")
                     task_type = "text2music"
 
-            _lm_enabled = (LM_MODEL != "")
+            # The planner lays out a sung song (plan + length). input.planner=false turns it
+            # off for one job, for same-worker comparisons.
+            _lm_enabled = bool(LM_MODEL and task_type == "text2music" and lyrics.strip()
+                               and lyrics.strip() != "[Instrumental]" and input_data.get("planner", True))
+            _peak_vram_reset()
             params = GenerationParams(
                 task_type=task_type,
                 caption=prompt,
@@ -699,7 +704,7 @@ def _handle_job(job):
                 bpm=int(bpm) if bpm is not None else None,
                 keyscale=key_scale or "",
                 timesignature=str(time_signature) if time_signature else "",
-                duration=duration,
+                duration=-1.0 if _lm_enabled else duration,  # -1: the planner picks the length
                 inference_steps=steps,
                 guidance_scale=guidance_scale,
                 seed=int(seed) if seed and seed != -1 else -1,
@@ -709,11 +714,12 @@ def _handle_job(job):
                 # V3: Don't let LM rewrite our vocal-centric caption or override language
                 use_cot_caption=False,
                 use_cot_language=False,
+                lm_top_p=1.0,  # 0.9 makes plans loop (ACE-Music-V1-Flash #283)
                 reference_audio=local_ref_audio,
                 src_audio=local_src_audio,
                 # <1.0 swaps to silence-src conditioning for the late steps, which would
                 # drop the surrounding song as context for the repainted region.
-                audio_cover_strength=1.0 if task_type == "repaint" else audio_cover_strength,
+                audio_cover_strength=1.0 if (task_type == "repaint" or _lm_enabled) else audio_cover_strength,
                 **(_repaint_kwargs(repaint_start, repaint_end) if task_type == "repaint" else {}),
             )
 
@@ -849,6 +855,9 @@ def _handle_job(job):
             alignment_scores = None
             lm_metadata = None
 
+            if _lm_enabled and result.extra_outputs.get("pred_latents") is not None:
+                duration = result.extra_outputs["pred_latents"].shape[1] / 25.0  # 25 latent frames/s
+
             # Capture lm_metadata (auto-detected BPM, key, time sig, language, genres)
             if result.extra_outputs:
                 raw_lm_meta = result.extra_outputs.get("lm_metadata")
@@ -935,6 +944,8 @@ def _handle_job(job):
         "alignment_scores": alignment_scores,  # DiT alignment scores {lm_score, dit_score}
         "lm_metadata": lm_metadata,    # LM auto-detected: bpm, keyscale, language, genres, etc.
         "duration": duration,
+        "planner": _lm_enabled,
+        "gpu": _gpu_report(),
         "format": ext,
         "seed": actual_seed,
         "generation_time": round(total_time, 2),
@@ -946,6 +957,23 @@ def _handle_job(job):
             "vocal_language": vocal_language,
             "bpm": bpm,
         },
+    }
+
+
+def _peak_vram_reset():
+    import torch
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+
+def _gpu_report():
+    import torch
+    if not torch.cuda.is_available():
+        return None
+    return {
+        "name": torch.cuda.get_device_name(0),
+        "total_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1),
+        "peak_gb": round(torch.cuda.max_memory_allocated() / 1e9, 1),
     }
 
 

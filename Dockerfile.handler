@@ -4,3 +4,4 @@
 ARG BASE_IMAGE=ghcr.io/mundoai/lamusica-xl-worker:78efab9cd7875c3d5c7d60003dc4bc169cc17c33
 FROM ${BASE_IMAGE}
 COPY handler.py /app/handler.py
+COPY ace-step-1.5/acestep/llm_inference.py /app/ace-step-1.5/acestep/llm_inference.py
