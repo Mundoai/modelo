@@ -5,10 +5,6 @@ ARG BASE_IMAGE=ghcr.io/mundoai/lamusica-xl-worker:78efab9cd7875c3d5c7d60003dc4bc
 FROM ${BASE_IMAGE}
 COPY handler.py /app/handler.py
 COPY ace-step-1.5/acestep/llm_inference.py /app/ace-step-1.5/acestep/llm_inference.py
-# Fast planner engine. If flash-attn is new here, the marker keeps the song model on its
-# current attention path, so only the planner changes.
-RUN python -c "import flash_attn; print('BASE flash_attn', flash_attn.__version__)" || \
-    (pip install --no-cache-dir --no-deps "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.0/flash_attn-2.8.3%2Bcu128torch2.9-cp312-cp312-linux_x86_64.whl" && touch /app/.flash_attn_planner_only)
+# Fast planner engine (triton and flash-attn are already in the base image)
 RUN pip install --no-cache-dir --no-deps ./ace-step-1.5/acestep/third_parts/nano-vllm && \
-    python -c "import torch, triton, flash_attn, nanovllm; print('ENGINE OK torch', torch.__version__, 'flash', flash_attn.__version__)" && \
-    (ls /app/.flash_attn_planner_only || echo "BASE HAD flash_attn")
+    PYTHONPATH=/app/ace-step-1.5 python -c "import torch, triton, flash_attn, nanovllm; print('ENGINE OK torch', torch.__version__, 'flash', flash_attn.__version__)"

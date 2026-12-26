@@ -415,7 +415,7 @@ def initialize_model():
             project_root=project_root,
             config_path=DIT_MODEL,
             device=device,
-            use_flash_attention=(device == "cuda" and not os.path.exists("/app/.flash_attn_planner_only")),
+            use_flash_attention=(device == "cuda"),
             compile_model=_use_compile,
             offload_to_cpu=CPU_OFFLOAD,
             offload_dit_to_cpu=CPU_OFFLOAD,
