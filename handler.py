@@ -697,6 +697,10 @@ def _handle_job(job):
             # off for one job, for same-worker comparisons.
             _lm_enabled = bool(LM_MODEL and task_type == "text2music" and lyrics.strip()
                                and lyrics.strip() != "[Instrumental]" and input_data.get("planner", True))
+            # input.planner_keep_length: plan at the requested duration instead of the planner's own.
+            # input.planner_strength: share of the steps that follow the plan (1.0 = all).
+            _planner_length = _lm_enabled and not input_data.get("planner_keep_length", False)
+            _planner_strength = float(input_data.get("planner_strength", 1.0))
             _peak_vram_reset()
             params = GenerationParams(
                 task_type=task_type,
@@ -707,7 +711,7 @@ def _handle_job(job):
                 bpm=int(bpm) if bpm is not None else None,
                 keyscale=key_scale or "",
                 timesignature=str(time_signature) if time_signature else "",
-                duration=-1.0 if _lm_enabled else duration,  # -1: the planner picks the length
+                duration=-1.0 if _planner_length else duration,  # -1: the planner picks the length
                 inference_steps=steps,
                 guidance_scale=guidance_scale,
                 seed=int(seed) if seed and seed != -1 else -1,
@@ -722,7 +726,8 @@ def _handle_job(job):
                 src_audio=local_src_audio,
                 # <1.0 swaps to silence-src conditioning for the late steps, which would
                 # drop the surrounding song as context for the repainted region.
-                audio_cover_strength=1.0 if (task_type == "repaint" or _lm_enabled) else audio_cover_strength,
+                audio_cover_strength=(1.0 if task_type == "repaint" else
+                                      _planner_strength if _lm_enabled else audio_cover_strength),
                 **(_repaint_kwargs(repaint_start, repaint_end) if task_type == "repaint" else {}),
             )
 
@@ -857,6 +862,10 @@ def _handle_job(job):
             lrc_text = None
             alignment_scores = None
             lm_metadata = None
+            plan_codes = None
+
+            if _lm_enabled and result.audios:
+                plan_codes = (result.audios[0].get("params") or {}).get("audio_codes") or None
 
             if _lm_enabled and result.extra_outputs.get("pred_latents") is not None:
                 duration = result.extra_outputs["pred_latents"].shape[1] / 25.0  # 25 latent frames/s
@@ -948,6 +957,7 @@ def _handle_job(job):
         "lm_metadata": lm_metadata,    # LM auto-detected: bpm, keyscale, language, genres, etc.
         "duration": duration,
         "planner": _lm_enabled,
+        "plan_codes": plan_codes,
         "gpu": _gpu_report(),
         "format": ext,
         "seed": actual_seed,
