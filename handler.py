@@ -415,7 +415,7 @@ def initialize_model():
             project_root=project_root,
             config_path=DIT_MODEL,
             device=device,
-            use_flash_attention=(device == "cuda"),
+            use_flash_attention=(device == "cuda" and not os.path.exists("/app/.flash_attn_planner_only")),
             compile_model=_use_compile,
             offload_to_cpu=CPU_OFFLOAD,
             offload_dit_to_cpu=CPU_OFFLOAD,
@@ -431,12 +431,15 @@ def initialize_model():
             lm_status, lm_success = _llm_handler.initialize(
                 checkpoint_dir=CHECKPOINTS_DIR,
                 lm_model_path=LM_MODEL,
-                backend="pt",
+                backend="vllm",
                 device=device,
                 offload_to_cpu=CPU_OFFLOAD,
             )
             if not lm_success:
                 raise RuntimeError(f"Planner init failed: {lm_status}")
+            # initialize() silently falls back to the 3-4x slower PyTorch path.
+            if device == "cuda" and _llm_handler.llm_backend != "vllm":
+                raise RuntimeError(f"Planner fast engine unavailable: {lm_status}")
             logger.info(f"[init] LLM ready: {lm_status[:100]}")
             if device == "cuda":
                 logger.info(f"[vram] after init: {torch.cuda.memory_allocated() / 1e9:.1f}GB allocated")
